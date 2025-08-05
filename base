@@ -1,0 +1,113 @@
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.signal import butter, filtfilt
+from scipy.fftpack import fft
+import time
+
+# ============================
+# Optical Heart Rate Measurement via PPG from Video
+# ============================
+
+# ----- Signal Processing Helpers -----
+def butter_bandpass(lowcut, highcut, fs, order=4):
+    nyq = 0.5 * fs
+    low = lowcut / nyq
+    high = highcut / nyq
+    b, a = butter(order, [low, high], btype='band')
+    return b, a
+
+def bandpass_filter(data, lowcut, highcut, fs, order=4):
+    b, a = butter_bandpass(lowcut, highcut, fs, order=order)
+    return filtfilt(b, a, data)
+
+# ----- Parameters -----
+fs = 30.0  # assumed webcam FPS
+lowcut = 0.75  # Hz (~45 bpm)
+highcut = 3.0  # Hz (~180 bpm)
+buffer_size = int(fs * 10)  # 10 seconds of data
+intensity_buffer = []
+
+# ----- Video Capture -----
+cap = cv2.VideoCapture(0)  # 0 for default camera
+cap.set(cv2.CAP_PROP_FPS, fs)
+
+plt.ion()
+fig, (ax_time, ax_freq) = plt.subplots(2, 1, figsize=(8, 6))
+
+start_time = time.time()
+
+try:
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        # Flip horizontally for mirror view
+        frame = cv2.flip(frame, 1)
+
+        # Define ROI (center of frame)
+        h, w, _ = frame.shape
+        roi_size = 100
+        x0, y0 = w//2 - roi_size//2, h//2 - roi_size//2
+        roi = frame[y0:y0+roi_size, x0:x0+roi_size]
+
+        # Extract mean green channel intensity
+        green_channel = roi[:, :, 1]
+        mean_intensity = np.mean(green_channel)
+        intensity_buffer.append(mean_intensity)
+
+        # Keep only the latest buffer_size samples
+        if len(intensity_buffer) > buffer_size:
+            intensity_buffer.pop(0)
+
+        # Process if we have enough samples
+        if len(intensity_buffer) == buffer_size:
+            # Remove DC component and filter
+            detrended = np.array(intensity_buffer) - np.mean(intensity_buffer)
+            filtered = bandpass_filter(detrended, lowcut, highcut, fs, order=4)
+
+            # FFT
+            N = len(filtered)
+            freqs = np.fft.fftfreq(N, d=1/fs)
+            fft_vals = np.abs(fft(filtered))**2
+
+            # Consider only positive freqs
+            idx = np.where(freqs > 0)
+            freqs = freqs[idx]
+            fft_vals = fft_vals[idx]
+
+            # Find peak frequency -> BPM
+            peak_idx = np.argmax(fft_vals)
+            peak_freq = freqs[peak_idx]
+            bpm = peak_freq * 60.0
+
+            # Plot time domain
+            ax_time.clear()
+            ax_time.plot(np.arange(N)/fs, filtered, color='g')
+            ax_time.set_title(f"PPG Signal - Estimated BPM: {bpm:.1f}")
+            ax_time.set_xlabel("Time (s)")
+            ax_time.set_ylabel("Filtered Intensity")
+
+            # Plot frequency domain
+            ax_freq.clear()
+            ax_freq.plot(freqs*60, fft_vals, color='b')
+            ax_freq.set_xlim(40, 180)
+            ax_freq.set_xlabel("Frequency (BPM)")
+            ax_freq.set_ylabel("Power")
+            ax_freq.set_title("Frequency Spectrum")
+
+            plt.pause(0.001)
+
+        # Show camera feed with ROI marked
+        cv2.rectangle(frame, (x0, y0), (x0+roi_size, y0+roi_size), (0, 255, 0), 2)
+        cv2.imshow("Camera Feed - Place Fingertip on ROI", frame)
+
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
+
+finally:
+    cap.release()
+    cv2.destroyAllWindows()
+    plt.ioff()
+    plt.show()
